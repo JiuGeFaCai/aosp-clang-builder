@@ -1,15 +1,40 @@
-验证记录：2026-10-11。
+# 如何验证工具链
 
-已通过的检查：
+每次构建的结果以[工作流记录](https://github.com/JiuGeFaCai/aosp-clang-builder/actions/workflows/build.yml)为准。`BUILD_INFO.json` 记录对应的源码、工具版本和打包前检查。解压后的 GKI 测试在单独的任务中执行，需查看该任务的状态。
 
-- actionlint 1.7.12：GitHub Actions 工作流语法与输入检查。
-- 8 项 Python 测试：补丁版本边界与顺序、嵌套仓库中的补丁应用、固定默认提交、分支回退、版本变体识别及安全读取版本元数据。
-- 对 LLVM 基础提交 `fc57f88f007497a4ead0ec8607ac66e1847b02d6` 中补丁涉及的原始文件，按固定的 AOSP `llvm_android` 提交 `43ef7af1325b43e13d926d74a89741d4ace5fcf8` 应用了全部 57 个补丁，均成功。使用了与官方一致的 GNU patch 参数。
-- 实际解析了 `r522817` 和 `r547379` 的发布分支与版本元数据；前者解析到 `r522817d`，后者为 `r547379`。
-- 核对了 Ubuntu 22.04 ARM64 的 Python 3.12 runner 包及 CMake ARM64 wheel。
+## 本地检查
 
-本地验证范围为工作流、版本元数据、补丁链与 Python 测试。完整 CMake 配置、LLVM 编译和 Ubuntu 24.04 容器运行检查由 GitHub Actions 执行，结果以仓库中的 Actions 运行记录为准。
+```bash
+python3 -m unittest discover -s tests -v
+shellcheck scripts/install-rust.sh scripts/bindgen scripts/gki-check scripts/gki-make
+actionlint
+```
 
-首次 CI 已成功编译 ARM64 Clang 19.0.1，并通过交叉编译及 ThinLTO/KCFI 检查，最低 glibc 为 2.35。干净的 Ubuntu 24.04 容器缺少 lld 自动引入的 libxml2.so.2；已在默认构建配置中关闭可选的 libxml2 依赖，修复后的构建结果见最新 Actions 运行。
+测试覆盖版本预设、补丁顺序与范围、工具查找、参数传递、符号链接、主机后端、libclang 和打包前置条件。
 
-上传项目并启动工作流后，将执行真实编译、所有安装工具的 ELF 架构与动态依赖检查、所选后端的交叉编译检查、AArch64 ThinLTO/KCFI 链接检查，以及 Ubuntu 24.04 容器检查。全部通过后才上传工具链压缩包。
+## 打包前
+
+1. `verify` 检查主机 ELF 架构、动态依赖、glibc 符号需求、版本、压缩调试信息和目标文件。启用 AArch64 时额外进行 ThinLTO/KCFI 编译链接，启用 BPF 时检查 BPF 目标。
+2. `relocation` 把工具链复制到含空格的新目录，保留相对链接。清空自定义搜索路径，验证内置头文件、compiler-rt、主机程序和默认 lld 的查找。启用 Rust 时还运行 `gki-check`。
+3. `compatibility` 在原生 Ubuntu 24.04 容器中只读挂载工具链，执行 Clang、lld 和按所选配置启用的 KCFI、Rust 检查。
+4. `package` 生成单目录 tar.xz、SHA-256 校验文件和构建记录。旧包重打包时只检查已有组件。
+
+## 从最终压缩包验证 GKI
+
+ARM64 主机、`r536225`、启用 Rust 且保留 ARM 后端时，工作流在另一台 Ubuntu 24.04 ARM64 主机下载产物并校验 SHA-256。内核固定在 [android16-6.12 的 105b5745](https://github.com/aosp-mirror/kernel_common/tree/105b5745f1d771060aa9fb7f75821f69bb2298fd)。可在安装好主机依赖后复现。
+
+```bash
+TC="$PWD/clang-r536225"
+KERNEL="$HOME/android16-6.12/common"
+OUT="$KERNEL/out"
+env -i PATH=/usr/bin:/bin "$TC/bin/gki-check"
+"$TC/bin/gki-make" -C "$KERNEL" O="$OUT" rustavailable
+"$TC/bin/gki-make" -C "$KERNEL" O="$OUT" gki_defconfig
+grep -qx 'CONFIG_RUST=y' "$OUT/.config"
+"$TC/bin/gki-make" -C "$KERNEL" O="$OUT" -j4 prepare
+test -s "$OUT/rust/bindings/bindings_generated.rs"
+test -s "$OUT/rust/bindings.o"
+test -s "$OUT/rust/kernel.o"
+```
+
+`gki-check` 使用[内核相同的版本探针](https://android.googlesource.com/kernel/common/+/refs/heads/android16-6.12/scripts/rust_is_available_bindgen_libclang.h)确认 bindgen 实际加载的 libclang 与 Clang 版本相同，并编译绑定。`prepare` 进一步检查内核头文件、Rust 的 core、宏和内核库。验证范围止于这些构建步骤，不包括完整 Image、设备启动、厂商模块加载或 KMI 一致性。

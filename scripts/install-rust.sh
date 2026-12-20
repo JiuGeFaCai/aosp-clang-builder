@@ -26,7 +26,7 @@ export CARGO_TARGET_DIR="$work/target"
 cargo build --release --locked --jobs "$jobs" --manifest-path "$work/$crate/Cargo.toml"
 
 dest="$prefix/libexec/rust"
-mkdir -p "$dest/bin" "$dest/share/doc" "$prefix/licenses"
+mkdir -p "$prefix/bin" "$dest/bin" "$dest/share/doc" "$prefix/licenses"
 cp -a "$RUST_SYSROOT/lib" "$dest/"
 cp -a "$RUST_SYSROOT/share/doc/"{rust,rustfmt} "$dest/share/doc/"
 for tool in rustc rustdoc rustfmt; do
