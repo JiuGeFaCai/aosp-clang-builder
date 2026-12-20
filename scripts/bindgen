@@ -1,0 +1,6 @@
+#!/bin/sh
+# clang-sys dlopens libclang. Set paths just for this process and its children.
+set -eu
+bin=$(dirname "$(readlink -f "$0")")
+export PATH="$bin:$PATH" CLANG_PATH="$bin/clang" LIBCLANG_PATH="$bin/../lib"
+exec "$bin/../libexec/bindgen" "$@"

@@ -33,6 +33,10 @@ on:
         description: "构建项目，需包含 clang;lld；需要额外工具时添加 ;clang-tools-extra"
         default: "clang;lld"
         type: string
+      include_rust:
+        description: "打包 Rust 1.82.0、rust-src、rustfmt 和 bindgen 0.69.5，适用于 GKI 6.12"
+        default: true
+        type: boolean
       jobs:
         description: "编译并行数：0 按 CPU 和内存自动选择；链接固定使用 1 个任务"
         default: "0"
@@ -54,6 +58,8 @@ jobs:
     name: 构建工具链
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
+    outputs:
+      check_gki: ${{ steps.package.outputs.check_gki }}
     defaults:
       run:
         shell: bash
@@ -65,11 +71,13 @@ jobs:
       BUILD_PROJECTS: ${{ inputs.projects }}
       BUILD_JOBS: ${{ inputs.jobs }}
       CMAKE_ARGS: ${{ inputs.cmake_args }}
-      GH_TOKEN: ${{ github.token }}
+      INCLUDE_RUST: ${{ inputs.include_rust }}
 
     steps:
       - name: 检出项目源码
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: 配置 Python 3.12
         uses: actions/setup-python@v7.0.0
@@ -83,7 +91,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential clang lld git patch ninja-build binutils file xz-utils ca-certificates \
-            zlib1g-dev libzstd-dev
+            zlib1g-dev libzstd-dev curl
           python -m pip install --disable-pip-version-check "cmake>=3.28,<4"
           mkdir -p .build/logs
           uname -m
@@ -92,6 +100,8 @@ jobs:
           python -m unittest discover -s tests -v
 
       - name: 下载源码并应用 AOSP 补丁
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python scripts/build.py prepare \
@@ -103,7 +113,10 @@ jobs:
       - name: 编译并安装工具链
         run: |
           set -euo pipefail
+          extra=()
+          if [[ "$INCLUDE_RUST" != true ]]; then extra+=(--without-rust); fi
           python scripts/build.py build \
+            "${extra[@]}" \
             --targets "$BUILD_TARGETS" \
             --projects "$BUILD_PROJECTS" \
             --jobs "$BUILD_JOBS" \
@@ -126,6 +139,7 @@ jobs:
           python scripts/build.py compatibility 2>&1 | tee .build/logs/ubuntu-24.04.log
 
       - name: 打包工具链
+        id: package
         run: |
           set -euo pipefail
           python scripts/build.py package 2>&1 | tee .build/logs/package.log
@@ -133,6 +147,10 @@ jobs:
           import json, os
           from pathlib import Path
           info = json.loads(Path(".build/source-lock.json").read_text())
+          check = ("rust" in info and info["host_architecture"] == "aarch64"
+                   and info["clang_revision"] == "r536225" and "ARM" in info["targets"])
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"check_gki={str(check).lower()}", file=output)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               summary.write(
                   f"已编译 **{info['clang_revision']} / Clang {info['clang_version']}**，"
@@ -143,6 +161,8 @@ jobs:
                   f"最低 glibc 版本：{info['minimum_glibc']}。\n\n"
                   "Ubuntu 24.04 运行与链接验证已通过。\n"
               )
+              if "rust" in info:
+                  summary.write("\n已验证包内 Rust、rust-src、bindgen 和同版本 libclang。\n")
           PY
 
       - name: 上传工具链压缩包
@@ -165,3 +185,45 @@ jobs:
           if-no-files-found: ignore
           include-hidden-files: true
           retention-days: 14
+
+  gki:
+    name: 验证 ARM64 压缩包和 Android 6.12 GKI
+    needs: build
+    if: needs.build.outputs.check_gki == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - name: 获取固定的 android16-6.12 内核源码
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: aosp-mirror/kernel_common
+          ref: 105b5745f1d771060aa9fb7f75821f69bb2298fd
+          path: kernel
+          persist-credentials: false
+
+      - name: 下载本次构建的工具链
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: aosp-clang-${{ inputs.clang_revision }}-ARM64
+          path: dist
+
+      - name: 解压并构建 GKI 的 Rust 绑定与内核库
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev libdw-dev \
+            libcap-dev pahole pkg-config rsync cpio python3 zlib1g-dev libzstd-dev
+          (cd dist && sha256sum -c ./*.sha256)
+          tar -xf dist/*.tar.xz
+          tc="$PWD/clang-r536225"
+          env -i PATH=/usr/bin:/bin "$tc/bin/gki-check"
+          gki=(env -i PATH=/usr/bin:/bin HOME="$HOME" "$tc/bin/gki-make" -C kernel O="$RUNNER_TEMP/out")
+          "${gki[@]}" rustavailable
+          "${gki[@]}" gki_defconfig
+          grep -qx 'CONFIG_RUST=y' "$RUNNER_TEMP/out/.config"
+          "${gki[@]}" -j"$(nproc)" prepare
+          test -s "$RUNNER_TEMP/out/rust/bindings/bindings_generated.rs"
+          test -s "$RUNNER_TEMP/out/rust/bindings.o"
+          test -s "$RUNNER_TEMP/out/rust/kernel.o"

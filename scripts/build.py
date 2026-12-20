@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -24,6 +25,7 @@ import urllib.request
 
 TOOLCHAIN_REPO = "aosp-mirror-neo/toolchain_llvm_android"
 LLVM_REPO = "llvm/llvm-project"
+SCRIPTS = Path(__file__).resolve().parent
 PRESETS = {
     # clang-r487747c's manifest_10087095.xml (Android 14).
     "r487747c": "8443a75fcd5c80245b194f6510b98a11098fe7fe",
@@ -34,7 +36,9 @@ COMPONENTS = [
     "clang", "clang-resource-headers", "lld", "llvm-ar", "llvm-nm",
     "llvm-objcopy", "llvm-objdump", "llvm-profdata", "llvm-readobj",
     "llvm-size", "llvm-strings", "llvm-strip", "llvm-symbolizer",
-    "llvm-as", "llvm-dis", "llvm-link", "llc", "opt",
+    "llvm-as", "llvm-dis", "llvm-link", "llc", "opt", "llvm-cov",
+    "llvm-cxxfilt", "llvm-dwarfdump", "llvm-dwp", "llvm-config",
+    "libclang", "libclang-headers",
 ]
 SMOKE_SOURCE = """typedef unsigned (*callback)(unsigned);
 __attribute__((noinline)) unsigned increment(unsigned x) { return x + 1; }
@@ -56,10 +60,14 @@ class BuildError(RuntimeError):
 def run(command, *, cwd=None, capture=False, display=True, env=None):
     print("+ " + shlex.join(str(x) for x in command), flush=True)
     result = subprocess.run(
-        [str(x) for x in command], cwd=cwd, check=True, text=True, env=env,
+        [str(x) for x in command], cwd=cwd, text=True, env=env,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.STDOUT if capture else None,
     )
+    if result.returncode:
+        if capture:
+            print(result.stdout, file=sys.stderr)
+        result.check_returncode()
     if capture:
         if display:
             print(result.stdout.strip(), flush=True)
@@ -312,11 +320,45 @@ def automatic_jobs():
     return available
 
 
+def build_builtins(work, prefix, jobs):
+    """Build native compiler-rt using the new Clang, including its resource layout."""
+    compiler = prefix / "bin/clang"
+    triple = run([compiler, "-print-target-triple"], capture=True).strip()
+    build_dir = work / "builtins"
+    run([
+        "cmake", "-G", "Ninja", "-S", work / "sources/llvm-project/compiler-rt/lib/builtins",
+        "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release",
+        f"-DLLVM_CMAKE_DIR={work}/build/lib/cmake/llvm",
+        f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_ASM_COMPILER={compiler}",
+        f"-DCMAKE_C_COMPILER_TARGET={triple}", f"-DCMAKE_ASM_COMPILER_TARGET={triple}",
+        f"-DCMAKE_AR={prefix}/bin/llvm-ar", f"-DCMAKE_RANLIB={prefix}/bin/llvm-ranlib",
+        "-DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON",
+    ])
+    run(["cmake", "--build", build_dir, "--target", "builtins", "--parallel", jobs])
+    archives = list(build_dir.rglob("libclang_rt.builtins*.a"))
+    # LLVM 17 and 19 may use different layouts. Ask the installed driver.
+    dest = builtins_path(prefix)
+    if len(archives) != 1:
+        raise BuildError(f"Expected one native compiler-rt builtins archive, found {archives}.")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(archives[0], dest)
+
+
+def builtins_path(prefix, env=None):
+    path = Path(run([prefix / "bin/clang", "--rtlib=compiler-rt", "-print-libgcc-file-name"],
+                    capture=True, env=env).strip())
+    if not path.resolve().is_relative_to((prefix / "lib/clang").resolve()):
+        raise BuildError(f"Clang selected compiler-rt outside the toolchain: {path}")
+    return path
+
+
 def build(args, work):
     metadata = load_metadata(work)
     architecture = native_architecture()
     targets = split_options(args.targets, "targets")
-    targets = [{"aarch64": "AArch64", "x86_64": "X86"}[architecture] if t == "Native" else t for t in targets]
+    host_target = {"aarch64": "AArch64", "x86_64": "X86"}[architecture]
+    # GKI also builds native host programs such as fixdep and modpost.
+    targets = list(dict.fromkeys(host_target if t == "Native" else t for t in [*targets, host_target]))
     projects = split_options(args.projects, "projects")
     if not {"clang", "lld"}.issubset(projects):
         raise BuildError("Include clang and lld in --projects.")
@@ -326,6 +368,8 @@ def build(args, work):
         raise BuildError("--jobs must be zero (automatic) or a positive number.")
     jobs = args.jobs or automatic_jobs()
     prefix = work / "install" / f"clang-{metadata['clang_revision']}"
+    if prefix.exists() and not args.configure_only:
+        raise BuildError(f"Install path already exists: {prefix}. Use a clean install directory.")
     compiler, cxx = compiler_pair()
     linker = next((shutil.which(name) for name in ("ld.lld-22", "ld.lld-21", "ld.lld-20", "ld.lld-19", "ld.lld-18", "ld.lld-17", "ld.lld-16", "ld.lld-15", "ld.lld-14", "ld.lld") if shutil.which(name)), None)
     if not linker:
@@ -338,6 +382,9 @@ def build(args, work):
         f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_CXX_COMPILER={cxx}",
         f"-DLLVM_USE_LINKER={linker}",
         "-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++ -static-libgcc",
+        "-DCLANG_DEFAULT_LINKER=lld", "-DLLVM_ENABLE_PIC=ON",
+        "-DLIBCLANG_BUILD_STATIC=OFF",
         f"-DLLVM_ENABLE_PROJECTS={';'.join(projects)}",
         f"-DLLVM_TARGETS_TO_BUILD={';'.join(targets)}",
         f"-DLLVM_DISTRIBUTION_COMPONENTS={';'.join(components)}",
@@ -348,7 +395,7 @@ def build(args, work):
         "-DLLVM_APPEND_VC_REV=OFF",
         "-DLLVM_ENABLE_TERMINFO=OFF", "-DLLVM_ENABLE_LIBEDIT=OFF",
         "-DLLVM_ENABLE_LIBXML2=OFF",
-        "-DLLVM_ENABLE_ZLIB=OFF", "-DLLVM_ENABLE_ZSTD=OFF",
+        "-DLLVM_ENABLE_ZLIB=FORCE_ON", "-DLLVM_ENABLE_ZSTD=FORCE_ON",
         "-DLLVM_BUILD_LLVM_DYLIB=OFF", "-DLLVM_LINK_LLVM_DYLIB=OFF",
         "-DCLANG_LINK_CLANG_DYLIB=OFF",
         f"-DCLANG_VENDOR=AOSP {metadata['clang_revision']} (native {architecture} rebuild) ",
@@ -361,7 +408,10 @@ def build(args, work):
     options += extra
     build_dir = work / "build"
     run(["cmake", "-S", work / "sources/llvm-project/llvm", "-B", build_dir, "-G", "Ninja", *options])
+    for key in ("verification", "relocation_verification", "ubuntu_24_04_compatibility", "rust"):
+        metadata.pop(key, None)
     metadata.update({
+        "bundle_format": 2,
         "host_architecture": architecture, "targets": targets, "projects": projects,
         "install_prefix": str(prefix), "build_jobs": jobs, "cmake_options": options,
         "host_glibc": run(["getconf", "GNU_LIBC_VERSION"], capture=True).strip(),
@@ -372,21 +422,32 @@ def build(args, work):
     if args.configure_only:
         print("Configuration validated; compilation was not requested.", flush=True)
         return
+    if not args.without_rust:
+        run(["bash", SCRIPTS / "install-rust.sh", work / "rust/bundle", work / "rust", jobs])
+        metadata["rust"] = {
+            "compiler": run([work / "rust/bundle/bin/rustc", "-vV"], capture=True).strip(),
+            "bindgen": run([work / "rust/bundle/bin/bindgen", "--version"], capture=True).strip(),
+        }
+        save_metadata(work, metadata)
     run(["cmake", "--build", build_dir, "--target", "distribution", "--parallel", jobs])
     run(["cmake", "--build", build_dir, "--target", "install-distribution-stripped", "--parallel", jobs])
     aliases = {
         "clang++": "clang", "clang-cpp": "clang", "ld.lld": "lld",
         "llvm-ranlib": "llvm-ar", "llvm-readelf": "llvm-readobj", "llvm-addr2line": "llvm-symbolizer",
+        "llvm-strip": "llvm-objcopy", "clang.real": "clang", "clang++.real": "clang++",
     }
     for alias, target in aliases.items():
         path = prefix / "bin" / alias
         if not path.exists():
             path.symlink_to(target)
+    build_builtins(work, prefix, jobs)
+    if not args.without_rust:
+        shutil.copytree(work / "rust/bundle", prefix, dirs_exist_ok=True, symlinks=True)
     (prefix / "validation").mkdir(exist_ok=True)
     (prefix / "validation/kernel-smoke.c").write_text(SMOKE_SOURCE)
     notices = prefix / "licenses"
     notices.mkdir(exist_ok=True)
-    for directory in ("llvm", "clang", "lld"):
+    for directory in ("llvm", "clang", "lld", "compiler-rt", "clang-tools-extra"):
         license_file = work / "sources/llvm-project" / directory / "LICENSE.TXT"
         if license_file.is_file():
             shutil.copyfile(license_file, notices / f"{directory}-LICENSE.TXT")
@@ -403,20 +464,41 @@ def elf_machine(path):
     return struct.unpack_from("<H" if header[5] == 1 else ">H", header, 18)[0]
 
 
+def check_layout(prefix, metadata):
+    """Reject broken links and dependencies on paths outside the archive."""
+    for item in prefix.rglob("*"):
+        if item.is_symlink() and (item.readlink().is_absolute() or not item.exists()
+                                  or not item.resolve().is_relative_to(prefix.resolve())):
+            raise BuildError(f"Non-relocatable symlink: {item} -> {item.readlink()}")
+    required = []
+    if metadata.get("bundle_format") == 2:
+        required += ["lib/libclang.so", "include/clang-c/Index.h", "bin/clang++", "bin/llvm-config"]
+    if "rust" in metadata:
+        required += ["bin/rustc", "bin/rustfmt", "bin/bindgen", "libexec/bindgen",
+                     "bin/gki-check", "bin/gki-make", "libexec/rust/lib/rustlib/src/rust/library/core/src/lib.rs"]
+    for name in required:
+        if not (prefix / name).is_file():
+            raise BuildError(f"Missing toolchain file: {name}")
+
+
 def verify(args, work):
     metadata = load_metadata(work)
     prefix = Path(metadata["install_prefix"])
     machine = {"aarch64": 183, "x86_64": 62}[native_architecture()]
     if native_architecture() != metadata["host_architecture"]:
         raise BuildError("Verify the toolchain on its native host architecture.")
+    check_layout(prefix, metadata)
     required = ["clang", "ld.lld", "llvm-ar", "llvm-nm", "llvm-objcopy", "llvm-objdump", "llvm-ranlib", "llvm-readelf", "llvm-strip", "llvm-profdata", "llc"]
     for name in required:
         executable = prefix / "bin" / name
         if elf_machine(executable) != machine:
             raise BuildError(f"{name} has the wrong host architecture.")
     glibc_versions = []
-    executables = sorted({p.resolve() for p in (prefix / "bin").iterdir() if p.is_file()})
-    for executable in executables:
+    binaries = list((prefix / "bin").iterdir()) + list((prefix / "lib").glob("*.so*"))
+    if "rust" in metadata:
+        binaries.append(prefix / "libexec/bindgen")
+        binaries.extend((prefix / "libexec/rust/lib").glob("*.so*"))
+    for executable in sorted({p.resolve() for p in binaries if p.is_file()}):
         with executable.open("rb") as stream:
             if stream.read(4) != b"\x7fELF":
                 continue
@@ -437,6 +519,11 @@ def verify(args, work):
     checks.mkdir(exist_ok=True)
     sample = checks / "kernel-smoke.c"
     sample.write_text(SMOKE_SOURCE)
+    if metadata.get("bundle_format") == 2:
+        for codec in ("zlib", "zstd"):
+            run([prefix / "bin/clang", "-Werror", "-g", f"-gz={codec}", "-c",
+                 sample, "-o", checks / f"{codec}.o"])
+            run([prefix / "bin/ld.lld", "-r", checks / f"{codec}.o", "-o", checks / f"{codec}-linked.o"])
     targets = {"AArch64": ("aarch64-linux-gnu", 183), "ARM": ("armv7a-linux-gnueabi", 40), "X86": ("x86_64-linux-gnu", 62), "RISCV": ("riscv64-linux-gnu", 243)}
     for backend, (triple, target_machine) in targets.items():
         if backend not in metadata["targets"]:
@@ -475,6 +562,8 @@ def compatibility(args, work):
     docker_platform = {"aarch64": "linux/arm64", "x86_64": "linux/amd64"}[metadata["host_architecture"]]
     # A stock image also checks that optional host libraries were not required.
     command = "/toolchain/bin/clang --version; /toolchain/bin/ld.lld --version"
+    if "rust" in metadata:
+        command += "; /toolchain/bin/gki-check"
     if "AArch64" in metadata["targets"]:
         command += (
             "; /toolchain/bin/clang --target=aarch64-linux-gnu -O2 -ffreestanding "
@@ -492,7 +581,7 @@ def write_usage_files(prefix, metadata):
     (prefix / "install.sh").unlink(missing_ok=True)
     (prefix / "README.txt").write_text(
         f"AOSP Clang {metadata['clang_revision']} / Linux {metadata['host_architecture']}\n\n"
-        "在同一 CPU 架构的 Ubuntu 22.04 / 24.04（含手机 chroot / proot）中使用。\n"
+        f"用于相同架构的 Ubuntu Linux，最低 glibc {metadata['minimum_glibc']}。\n"
         "解压后进入本目录即可运行，无需设置头文件、资源目录或动态库路径：\n\n"
         "  ./bin/clang --version\n"
         "  ./bin/ld.lld --version\n\n"
@@ -500,6 +589,13 @@ def write_usage_files(prefix, metadata):
         "Clang 会自动查找包内的内置头文件和同目录下的 LLVM 工具。\n\n"
         "编译内核可使用 make LLVM=/工具链所在目录/bin/ ARCH=arm64。\n"
         "普通 Ubuntu C/C++ 程序所需的系统头文件和运行库由 build-essential 提供。\n"
+        + ("\nGKI 6.12（需安装内核的主机依赖）\n"
+           "  ./bin/gki-check\n"
+           "  ./bin/gki-make -C /内核源码 O=out rustavailable\n"
+           "  ./bin/gki-make -C /内核源码 O=out gki_defconfig\n"
+           "  ./bin/gki-make -C /内核源码 O=out -j4\n"
+           "Rust 为上游 1.82.0，包含 rust-src、rustfmt 和 bindgen 0.69.5。\n"
+           if "rust" in metadata else "")
     )
 
 
@@ -510,17 +606,11 @@ def relocation(args, work):
     write_usage_files(prefix, metadata)
     checks = work / "checks"
     checks.mkdir(exist_ok=True)
-    environment = {key: value for key, value in os.environ.items() if key not in {
-        "LD_LIBRARY_PATH", "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
-        "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH",
-    }}
-    environment["PATH"] = "/usr/bin:/bin"
-    relocation_root = checks / "relocated toolchain"
-    if relocation_root.exists():
-        shutil.rmtree(relocation_root)
-    moved = relocation_root / f"clang-{metadata['clang_revision']}"
-    shutil.copytree(prefix, moved, symlinks=True)
-    try:
+    environment = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    with tempfile.TemporaryDirectory(dir=checks, prefix="relocated toolchain ") as directory:
+        relocation_root = Path(directory)
+        moved = relocation_root / "different name"
+        shutil.copytree(prefix, moved, symlinks=True)
         compiler = moved / "bin/clang"
         run([compiler, "--version"], env=environment)
         resource = Path(run([compiler, "-print-resource-dir"], capture=True, env=environment).strip())
@@ -529,6 +619,16 @@ def relocation(args, work):
         sample = relocation_root / "headers.c"
         sample.write_text("#include <stddef.h>\n#include <stdint.h>\n#include <stdarg.h>\n" + SMOKE_SOURCE)
         run([compiler, "-ffreestanding", "-fsyntax-only", sample], env=environment)
+        modern = metadata.get("bundle_format") == 2
+        if modern:
+            if not builtins_path(moved, env=environment).is_file():
+                raise BuildError("Relocated Clang cannot find its native compiler-rt builtins.")
+            host = relocation_root / "host.c"
+            host.write_text("#include <stdio.h>\nint main(void) { return puts(\"host OK\") < 0; }\n")
+            run([compiler, "--rtlib=compiler-rt", host, "-o", relocation_root / "host"], env=environment)
+            run([relocation_root / "host"], env=environment)
+        if "rust" in metadata:
+            run([moved / "bin/gki-check"], env=environment)
         for backend, triple, machine in (
             ("AArch64", "aarch64-linux-gnu", 183), ("ARM", "armv7a-linux-gnueabi", 40),
             ("X86", "x86_64-linux-gnu", 62), ("RISCV", "riscv64-linux-gnu", 243),
@@ -539,7 +639,7 @@ def relocation(args, work):
             flags = ["-flto=thin", "-fsanitize=kcfi"] if backend == "AArch64" else []
             command = [
                 compiler, f"--target={triple}", "-O2", "-ffreestanding", "-fno-stack-protector",
-                "-nostdlib", "-fuse-ld=lld", "-Wl,-e,_start", *flags, sample, "-o", linked,
+                "-nostdlib", *([] if modern else ["-fuse-ld=lld"]), "-Wl,-e,_start", *flags, sample, "-o", linked,
             ]
             plan = run([*command, "-###"], capture=True, display=False, env=environment)
             if str(moved / "bin/ld.lld") not in plan:
@@ -550,18 +650,19 @@ def relocation(args, work):
             break
         for name in ("clang++", "ld.lld", "llvm-ar"):
             run([moved / "bin" / name, "--version"], env=environment)
-    finally:
-        shutil.rmtree(relocation_root)
     metadata["relocation_verification"] = "passed: moved directory with spaces, clean environment, bundled headers, bundled lld, direct LLVM tools"
+    if "rust" in metadata:
+        metadata["relocation_verification"] += ", rust-src, matching libclang via bindgen, no_std Rust object"
     save_metadata(work, metadata)
     (prefix / "BUILD_INFO.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
 def package(args, work):
     metadata = load_metadata(work)
-    if "verification" not in metadata:
-        raise BuildError("Run verify before packaging.")
+    if "verification" not in metadata or "relocation_verification" not in metadata:
+        raise BuildError("Run verify and relocation before packaging.")
     prefix = Path(metadata["install_prefix"])
+    check_layout(prefix, metadata)
     write_usage_files(prefix, metadata)
     output = Path(args.output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -587,6 +688,8 @@ def main():
     parser.add_argument("--jobs", type=int, default=0)
     parser.add_argument("--cmake-args", default="")
     parser.add_argument("--configure-only", action="store_true")
+    parser.add_argument("--without-rust", action="store_true",
+                        help="Omit rustc, rust-src, rustfmt, bindgen and the GKI helpers.")
     parser.add_argument("--work-dir", default=".build")
     parser.add_argument("--output-dir", default="dist")
     args = parser.parse_args()

@@ -1,0 +1,41 @@
+#!/bin/sh
+# Exercise the same libclang version probe as scripts/rust_is_available.sh.
+set -eu
+bin=$(dirname "$(readlink -f "$0")")
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export LC_ALL=C
+cd "$tmp"
+"$bin/rustc" --version
+"$bin/bindgen" --version
+sysroot=$("$bin/rustc" --print sysroot)
+test "$(readlink -f "$sysroot")" = "$(readlink -f "$bin/../libexec/rust")"
+test -f "$sysroot/lib/rustlib/src/rust/library/core/src/lib.rs"
+test -f "$bin/../lib/libclang.so"
+cat > probe.h <<'HEADER'
+#pragma message("clang version " __clang_version__)
+#include <stddef.h>
+struct gki_probe { size_t len; unsigned int flags; };
+HEADER
+if ! "$bin/bindgen" probe.h --use-core --no-layout-tests --allowlist-type gki_probe \
+    --output bindings.rs -- -ffreestanding 2>diagnostics; then
+    cat diagnostics >&2
+    exit 1
+fi
+version() { sed -nE 's/.*clang version ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1; }
+clang=$("$bin/clang" --version | version)
+library=$(version < diagnostics)
+if [ -z "$clang" ] || [ "$library" != "$clang" ]; then
+    cat diagnostics >&2
+    echo "Clang $clang and bindgen's libclang $library must match" >&2
+    exit 1
+fi
+cat > probe.rs <<'RUST'
+#![no_std]
+include!("bindings.rs");
+#[no_mangle]
+pub fn gki_probe_size() -> usize { core::mem::size_of::<gki_probe>() }
+RUST
+"$bin/rustc" --edition=2021 --crate-type=lib --emit=obj probe.rs
+"$bin/ld.lld" -r probe.o -o linked.o
+echo "Clang and libclang $clang, rust-src and no_std bindings OK"
